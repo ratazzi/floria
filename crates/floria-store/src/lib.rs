@@ -21,7 +21,9 @@ pub use keys::{
     KeyProvider, KeychainKeyProvider, SshKeyProvider, KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE,
 };
 pub use recovery::{decrypt_recovery_key, export_recovery_key};
-pub use secure_enclave::{SecureEnclaveKeyProvider, SecureEnclaveProtection};
+pub use secure_enclave::{
+    rotate_store_key, SecureEnclaveKeyProvider, SecureEnclaveProtection, StoreKeyRotation,
+};
 pub use source::StoreSource;
 pub use store::{
     AgeDirStore, ManagedPlacement, NewSecret, SecretId, SecretOrigin, SecretRecord, SecretStore,

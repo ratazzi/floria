@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
@@ -25,8 +25,11 @@ use zeroize::Zeroizing;
 
 pub use floria_se::Protection as SecureEnclaveProtection;
 
+use crate::device::DeviceKeyStore;
 use crate::error::{StoreError, StoreResult};
 use crate::keys::{parse_identity, store_root_has_data, validate_private_key, KeyProvider};
+use crate::recovery::export_recovery_key;
+use crate::store::AgeDirStore;
 use crate::vault::write_new_atomic;
 
 const FORMAT: &str = "floria-secure-enclave-store-key";
@@ -131,21 +134,50 @@ impl SecureEnclaveKeyProvider {
                 store_root.display()
             )));
         }
-        let key = ssh_key::PrivateKey::random(
-            &mut ssh_key::rand_core::OsRng,
-            ssh_key::Algorithm::Ed25519,
-        )
-        .map_err(|error| StoreError::Key(format!("generate dedicated store key: {error}")))?;
-        let private_key = key
-            .to_openssh(ssh_key::LineEnding::LF)
-            .map_err(|error| StoreError::Key(format!("encode dedicated store key: {error}")))?;
-        Self::install(path, private_key.as_bytes(), protection)?;
+        let private_key = generate_store_key()?;
+        Self::install(path, &private_key, protection)?;
         Ok(true)
     }
 
     /// The decrypted store key, for recovery export. Unlocks (Touch ID) if not already unlocked.
     pub fn export_private_key(&self) -> StoreResult<Zeroizing<Vec<u8>>> {
         self.unlock()
+    }
+
+    fn protection(&self) -> StoreResult<SecureEnclaveProtection> {
+        match self.read_document()?.protection.as_str() {
+            "biometry" => Ok(SecureEnclaveProtection::Biometry),
+            "none" => Ok(SecureEnclaveProtection::None),
+            other => Err(StoreError::Key(format!(
+                "{}: unknown protection {other:?}",
+                self.path.display()
+            ))),
+        }
+    }
+
+    /// Where a rotation stages the next document. Never authoritative on its own: until it is
+    /// renamed over `path`, `device.age` stays decryptable by the current document.
+    fn staging_path(&self) -> PathBuf {
+        let mut path = self.path.clone().into_os_string();
+        path.push(".next");
+        PathBuf::from(path)
+    }
+
+    /// Make the staged document current and switch the cached key with it, under the cache lock
+    /// so no unlock can observe one without the other.
+    fn commit_staged(&self, staging: &Path, key: Zeroizing<Vec<u8>>) -> StoreResult<()> {
+        let mut unlocked = self
+            .unlocked
+            .lock()
+            .map_err(|_| StoreError::Key("Secure Enclave key cache is poisoned".to_string()))?;
+        std::fs::rename(staging, &self.path).map_err(|error| StoreError::io(&self.path, error))?;
+        if let Some(parent) = self.path.parent() {
+            std::fs::File::open(parent)
+                .and_then(|directory| directory.sync_all())
+                .map_err(|error| StoreError::io(parent, error))?;
+        }
+        *unlocked = Some(key);
+        Ok(())
     }
 
     fn read_document(&self) -> StoreResult<WrappedStoreKey> {
@@ -225,6 +257,121 @@ impl KeyProvider for SecureEnclaveKeyProvider {
         let private_key = self.unlock()?;
         parse_identity(&private_key, "secure enclave")
     }
+}
+
+/// Outcome of [`rotate_store_key`]. Fingerprints are SHA-256 of the store key's public half.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreKeyRotation {
+    pub recovery_key: PathBuf,
+    pub previous_fingerprint: String,
+    pub fingerprint: String,
+}
+
+/// Replace the store key with a freshly generated one that never exists on disk in plaintext.
+///
+/// Only `device.age` is wrapped by the store key, so rotation re-encrypts that one file; secret
+/// versions are untouched. The order keeps `device.age` decryptable by the current document at
+/// every step:
+///
+/// 1. publish the new key's recovery file (failure here changes nothing);
+/// 2. wrap the new key to a new enclave key at `<document>.next`;
+/// 3. re-encrypt `device.age` to the old *and* new keys;
+/// 4. rename `.next` over the document and switch the in-memory key;
+/// 5. re-encrypt `device.age` to the new key only, then read it back.
+///
+/// Failures in 2–3 roll back to the old key and remove the new recovery file. A crash between 4
+/// and 5 leaves `device.age` also readable by the old key until the next rotation. Backups taken
+/// before the rotation still need the previous recovery key.
+pub fn rotate_store_key(
+    store: &AgeDirStore,
+    provider: &Arc<SecureEnclaveKeyProvider>,
+    recovery_destination: &Path,
+    passphrase: &str,
+) -> StoreResult<StoreKeyRotation> {
+    let active = store.device_key_provider();
+    if !std::ptr::addr_eq(Arc::as_ptr(&active), Arc::as_ptr(provider)) {
+        return Err(StoreError::Key(
+            "the store is not opened with this Secure Enclave key".to_string(),
+        ));
+    }
+    let _maintenance = store.lock_for_maintenance()?;
+    let device = DeviceKeyStore::new(store.root().join("device.age"), Arc::clone(&active));
+    let previous = provider.unlock()?;
+    let device_id = device.load()?.device_id().to_string();
+    let protection = provider.protection()?;
+
+    let next = generate_store_key()?;
+    let recovery_key = export_recovery_key(&next, passphrase, recovery_destination)?;
+    let staging = provider.staging_path();
+    let staged = (|| {
+        // A leftover from an interrupted rotation is never authoritative (see step 2).
+        match std::fs::remove_file(&staging) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(StoreError::io(&staging, error)),
+        }
+        SecureEnclaveKeyProvider::install(&staging, &next, protection)?;
+        let staged = SecureEnclaveKeyProvider::new(staging.clone());
+        device.rewrap(&Recipients(vec![provider.as_ref(), &staged]))
+    })();
+    if let Err(error) = staged {
+        let _ = device.rewrap(provider.as_ref());
+        let _ = std::fs::remove_file(&staging);
+        let _ = std::fs::remove_file(&recovery_key);
+        return Err(error);
+    }
+
+    provider.commit_staged(&staging, next.clone())?;
+    device.rewrap(provider.as_ref())?;
+    let reloaded = device.load()?;
+    if reloaded.device_id() != device_id {
+        return Err(StoreError::Key(
+            "device identity changed during store key rotation".to_string(),
+        ));
+    }
+    Ok(StoreKeyRotation {
+        recovery_key,
+        previous_fingerprint: fingerprint(&previous)?,
+        fingerprint: fingerprint(&next)?,
+    })
+}
+
+/// Encrypt-only provider over several recipients, so a document stays readable by either key.
+struct Recipients<'a>(Vec<&'a dyn KeyProvider>);
+
+impl KeyProvider for Recipients<'_> {
+    fn recipients(&self) -> StoreResult<Vec<Box<dyn age::Recipient + Send>>> {
+        let mut all = Vec::new();
+        for provider in &self.0 {
+            all.extend(provider.recipients()?);
+        }
+        Ok(all)
+    }
+
+    fn identity(&self) -> StoreResult<Box<dyn age::Identity>> {
+        Err(StoreError::Key(
+            "a multi-recipient wrapper cannot decrypt".to_string(),
+        ))
+    }
+}
+
+fn generate_store_key() -> StoreResult<Zeroizing<Vec<u8>>> {
+    let key =
+        ssh_key::PrivateKey::random(&mut ssh_key::rand_core::OsRng, ssh_key::Algorithm::Ed25519)
+            .map_err(|error| StoreError::Key(format!("generate store key: {error}")))?;
+    let encoded = key
+        .to_openssh(ssh_key::LineEnding::LF)
+        .map_err(|error| StoreError::Key(format!("encode store key: {error}")))?;
+    Ok(Zeroizing::new(encoded.as_bytes().to_vec()))
+}
+
+fn fingerprint(private_key: &[u8]) -> StoreResult<String> {
+    let key = ssh_key::PrivateKey::from_openssh(private_key)
+        .map_err(|error| StoreError::Key(format!("parse store key: {error}")))?;
+    Ok(key
+        .public_key()
+        .fingerprint(ssh_key::HashAlg::Sha256)
+        .to_string())
 }
 
 fn public_line(private_key: &[u8]) -> StoreResult<String> {
@@ -380,6 +527,114 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("does not match"), "{error}");
+    }
+
+    /// Decrypt-only provider holding a raw key, to prove what an old key can still open.
+    struct RawKey(Zeroizing<Vec<u8>>);
+
+    impl KeyProvider for RawKey {
+        fn recipients(&self) -> StoreResult<Vec<Box<dyn age::Recipient + Send>>> {
+            unreachable!("decrypt only")
+        }
+
+        fn identity(&self) -> StoreResult<Box<dyn age::Identity>> {
+            parse_identity(&self.0, "test")
+        }
+    }
+
+    fn enclave_store(dir: &Path) -> (Arc<SecureEnclaveKeyProvider>, AgeDirStore) {
+        let path = dir.join("store-key.se");
+        SecureEnclaveKeyProvider::install(
+            &path,
+            store_key().as_bytes(),
+            SecureEnclaveProtection::None,
+        )
+        .unwrap();
+        let provider = Arc::new(SecureEnclaveKeyProvider::new(path));
+        let store = AgeDirStore::open(
+            dir.join("store"),
+            Arc::clone(&provider) as Arc<dyn KeyProvider>,
+        )
+        .unwrap();
+        (provider, store)
+    }
+
+    #[test]
+    fn rotation_replaces_the_store_key_and_keeps_data_readable() {
+        use crate::{NewSecret, SecretStore};
+        if !SecureEnclaveKeyProvider::is_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (provider, store) = enclave_store(dir.path());
+        let id = store
+            .put(NewSecret::managed("fixture"), b"fixture secret")
+            .unwrap();
+        let old_key = provider.export_private_key().unwrap();
+        let recovery = dir.path().join("recovery.age");
+
+        let rotation =
+            rotate_store_key(&store, &provider, &recovery, "fixture recovery passphrase").unwrap();
+
+        // The exported path is normalized (tempdirs live under the /var -> /private/var symlink).
+        assert_eq!(rotation.recovery_key, recovery.canonicalize().unwrap());
+        assert_ne!(rotation.previous_fingerprint, rotation.fingerprint);
+        assert!(!provider.staging_path().exists());
+        let recovered =
+            crate::decrypt_recovery_key(&recovery, "fixture recovery passphrase").unwrap();
+        assert_eq!(fingerprint(&recovered).unwrap(), rotation.fingerprint);
+        assert_eq!(provider.export_private_key().unwrap(), recovered);
+
+        // The old key no longer opens device.age; a fresh process with the new document does.
+        let device_path = dir.path().join("store/device.age");
+        let old = DeviceKeyStore::new(device_path.clone(), Arc::new(RawKey(old_key)));
+        assert!(old.load().is_err());
+        let reopened = Arc::new(SecureEnclaveKeyProvider::new(provider.path().to_path_buf()));
+        let store = AgeDirStore::open(dir.path().join("store"), reopened).unwrap();
+        assert_eq!(store.get(&id).unwrap().as_slice(), b"fixture secret");
+    }
+
+    #[test]
+    fn failed_rotation_leaves_the_old_key_in_charge() {
+        if !SecureEnclaveKeyProvider::is_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (provider, store) = enclave_store(dir.path());
+        let before = std::fs::read(provider.path()).unwrap();
+        let old_key = provider.export_private_key().unwrap();
+        let taken = dir.path().join("taken.age");
+        std::fs::write(&taken, b"existing").unwrap();
+
+        assert!(
+            rotate_store_key(&store, &provider, &taken, "fixture recovery passphrase").is_err()
+        );
+        assert_eq!(std::fs::read(&taken).unwrap(), b"existing");
+        assert_eq!(std::fs::read(provider.path()).unwrap(), before);
+        assert_eq!(provider.export_private_key().unwrap(), old_key);
+        let old = DeviceKeyStore::new(
+            dir.path().join("store/device.age"),
+            Arc::new(RawKey(old_key)),
+        );
+        assert!(old.load().is_ok());
+    }
+
+    #[test]
+    fn rotation_refuses_a_store_opened_with_another_provider() {
+        if !SecureEnclaveKeyProvider::is_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (provider, store) = enclave_store(dir.path());
+        let other = Arc::new(SecureEnclaveKeyProvider::new(provider.path().to_path_buf()));
+        let error = rotate_store_key(
+            &store,
+            &other,
+            &dir.path().join("r.age"),
+            "fixture recovery passphrase",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("not opened with"), "{error}");
     }
 
     #[test]
