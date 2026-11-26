@@ -699,6 +699,8 @@ dependencies = [
  "ff",
  "generic-array",
  "group",
+ "hkdf",
+ "pem-rfc7468",
  "pkcs8",
  "rand_core",
  "sec1",
@@ -989,6 +991,19 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "floria-se"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "getrandom 0.2.17",
+ "hkdf",
+ "p256",
+ "sha2",
+ "thiserror 2.0.18",
  "zeroize",
 ]
 
