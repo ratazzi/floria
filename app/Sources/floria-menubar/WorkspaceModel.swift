@@ -951,6 +951,16 @@ final class WorkspaceStore {
             passphrase: passphrase)
     }
 
+    func rotateStoreKey(
+        recoveryKeyAt path: String,
+        passphrase: String
+    ) async throws -> StoreKeyRotationReport {
+        guard let controlClient else { throw WorkspaceStoreError.controlUnavailable }
+        return try await controlClient.rotateStoreKey(
+            destination: (path as NSString).standardizingPath,
+            passphrase: passphrase)
+    }
+
     func exportDiagnostics(
         at path: String,
         includePaths: Bool
