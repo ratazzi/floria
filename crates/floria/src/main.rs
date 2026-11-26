@@ -742,7 +742,10 @@ fn cmd_keys_import_secure_enclave(
 
     match cfg.store_key_source {
         StoreKeySource::Auto => println!("key_source = \"auto\" now prefers the Secure Enclave"),
-        _ => println!("set [store] key_source = \"secure-enclave\" to use it"),
+        _ => println!(
+            "the installed Floria.app uses it from its next start; a development config needs \
+             [store] key_source = \"secure-enclave\" or \"auto\""
+        ),
     }
     match (&active, remove_file) {
         (ActiveStoreKey::SshFile(path), true) => {
