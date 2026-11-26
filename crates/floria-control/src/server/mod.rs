@@ -46,7 +46,8 @@ use crate::protocol::{
     DiagnosticsReport, DiscoveryReviewPlan, DiscoverySourceDisposition, HealthReport, ManagedLink,
     ManagedLinkStatus, ProjectCheckoutCandidate, ProjectCheckoutDiscovery,
     ProjectCheckoutInventory, ProtectedFile, ProtectedFileVersion, SecretValue, SshConfigStatus,
-    RecoveryKeyReport, ReplicationEnrollment, ReplicationStatus, SshIdentity, WorkspaceSnapshot,
+    RecoveryKeyReport, ReplicationEnrollment, ReplicationStatus, SshIdentity,
+    StoreKeyRotationReport, WorkspaceSnapshot,
     SyncConflictReview, SyncDeliveryOutcome, SyncDomainStatus, SyncInboundBatch, SyncInboundReport,
     SyncOutboundBatch, SyncEnrollmentPreparation, SyncEnrollmentReview, SyncSettlementReport,
     SyncVaultActivation, SyncVaultBootstrap, SyncVaultDevice,
@@ -107,6 +108,16 @@ pub trait RecoveryKeyExporter: Send + Sync + 'static {
         destination: &Path,
         passphrase: &str,
     ) -> Result<RecoveryKeyReport, String>;
+
+    /// Replace the store key with a fresh one; `destination` receives its recovery file, which
+    /// is published before anything else changes.
+    fn rotate_store_key(
+        &self,
+        _destination: &Path,
+        _passphrase: &str,
+    ) -> Result<StoreKeyRotationReport, String> {
+        Err("store key rotation is not supported by this runtime".to_string())
+    }
 }
 
 /// One deep, read-only health interface for every control-plane caller.

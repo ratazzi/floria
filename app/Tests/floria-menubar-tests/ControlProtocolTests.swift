@@ -15,7 +15,7 @@ final class ControlProtocolTests: XCTestCase {
         XCTAssertNil(request["params"])
 
         let response = Data(
-            #"{"request_id":6,"status":"ok","result":{"type":"pong","value":{"protocol_version":22,"daemon_version":"0.1.0","schema_version":14,"minimum_schema_version":14,"store_format_version":5,"minimum_store_format_version":5}}}"#.utf8)
+            #"{"request_id":6,"status":"ok","result":{"type":"pong","value":{"protocol_version":23,"daemon_version":"0.1.0","schema_version":14,"minimum_schema_version":14,"store_format_version":5,"minimum_store_format_version":5}}}"#.utf8)
         let decoded = try JSONDecoder().decode(
             ControlResponseEnvelope<ControlServerInfo>.self, from: response)
         let info = try XCTUnwrap(decoded.result?.value)
@@ -399,6 +399,31 @@ final class ControlProtocolTests: XCTestCase {
         let decoded = try JSONDecoder().decode(
             ControlResponseEnvelope<RecoveryKeyReport>.self, from: response)
         XCTAssertEqual(decoded.result?.value?.path, "/tmp/Floria Recovery Key.age")
+    }
+
+    func testStoreKeyRotationMatchesRustWireShape() throws {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let data = try ControlCommand.storeKeyRotate(
+            destination: "/tmp/Floria Recovery Key.age",
+            passphrase: "fixture recovery phrase"
+        ).requestData(requestID: 64, encoder: encoder)
+        let request = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let params = try XCTUnwrap(request["params"] as? [String: Any])
+
+        XCTAssertEqual(request["method"] as? String, "store_key_rotate")
+        XCTAssertEqual(params["destination"] as? String, "/tmp/Floria Recovery Key.age")
+        XCTAssertEqual(params["passphrase"] as? String, "fixture recovery phrase")
+
+        let response = Data(
+            #"{"request_id":64,"status":"ok","result":{"type":"store_key_rotation","value":{"recovery_key":"/tmp/Floria Recovery Key.age","previous_fingerprint":"SHA256:old","fingerprint":"SHA256:new"}}}"#.utf8)
+        let decoded = try JSONDecoder().decode(
+            ControlResponseEnvelope<StoreKeyRotationReport>.self, from: response)
+        let report = try XCTUnwrap(decoded.result?.value)
+        XCTAssertEqual(report.recoveryKey, "/tmp/Floria Recovery Key.age")
+        XCTAssertEqual(report.previousFingerprint, "SHA256:old")
+        XCTAssertEqual(report.fingerprint, "SHA256:new")
     }
 
     func testControlProtocolCompatibilityRejectsOldOrNewDaemons() throws {

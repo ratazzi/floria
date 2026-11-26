@@ -454,6 +454,22 @@ fn dispatch_uncoordinated(
                 .map(ControlResult::RecoveryKey)
                 .map_err(DispatchError::RecoveryKey)
         }
+        ControlCommand::StoreKeyRotate { destination, passphrase } => {
+            if !destination.is_absolute() {
+                return Err(DispatchError::Validation(
+                    "recovery key destination must be absolute".to_string(),
+                ));
+            }
+            recovery_key
+                .ok_or_else(|| {
+                    DispatchError::Validation(
+                        "store key rotation is unavailable on this control server".to_string(),
+                    )
+                })?
+                .rotate_store_key(&destination, passphrase.as_str())
+                .map(ControlResult::StoreKeyRotation)
+                .map_err(DispatchError::RecoveryKey)
+        }
         ControlCommand::Snapshot => {
             workspace_snapshot(catalog, store, mount_path)
         }

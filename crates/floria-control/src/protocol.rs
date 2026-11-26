@@ -28,7 +28,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 const MAX_MSG: usize = 8 << 20;
 pub(crate) const MAX_RECORD_SYNC_BATCH_BYTES: usize = 6 << 20;
-pub const CONTROL_PROTOCOL_VERSION: u32 = 22;
+pub const CONTROL_PROTOCOL_VERSION: u32 = 23;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlRequest {
@@ -81,6 +81,8 @@ pub enum ControlCommand {
     BackupCreate { destination: PathBuf },
     BackupVerify { backup: PathBuf },
     RecoveryKeyExport { destination: PathBuf, passphrase: SecretValue },
+    /// Replace the store key; `destination` receives the new key's recovery file.
+    StoreKeyRotate { destination: PathBuf, passphrase: SecretValue },
     DiagnosticsExport { destination: PathBuf, include_paths: bool },
     ReplicationStatus,
     ReplicationCreate { directory: PathBuf },
@@ -284,6 +286,7 @@ pub enum ControlResult {
     AccessHistory(Vec<AccessHistoryEvent>),
     Backup(BackupReport),
     RecoveryKey(RecoveryKeyReport),
+    StoreKeyRotation(StoreKeyRotationReport),
     Diagnostics(DiagnosticsReport),
     ReplicationStatus(ReplicationStatus),
     ReplicationEnrollment(ReplicationEnrollment),
@@ -438,6 +441,14 @@ pub struct BackupReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryKeyReport {
     pub path: PathBuf,
+}
+
+/// Fingerprints are SHA-256 of the store key's public half; `recovery_key` is the new key's file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreKeyRotationReport {
+    pub recovery_key: PathBuf,
+    pub previous_fingerprint: String,
+    pub fingerprint: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -987,6 +998,30 @@ mod tests {
         );
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains("fixture recovery phrase"));
+    }
+
+    #[test]
+    fn store_key_rotation_wire_shape_and_redaction() {
+        let request = ControlRequest {
+            request_id: 11,
+            command: ControlCommand::StoreKeyRotate {
+                destination: PathBuf::from("/tmp/Floria Recovery Key.age"),
+                passphrase: SecretValue::new("fixture recovery phrase"),
+            },
+        };
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value["method"], "store_key_rotate");
+        assert_eq!(value["params"]["passphrase"], "fixture recovery phrase");
+        assert!(!format!("{request:?}").contains("fixture recovery phrase"));
+
+        let result = ControlResult::StoreKeyRotation(StoreKeyRotationReport {
+            recovery_key: PathBuf::from("/tmp/Floria Recovery Key.age"),
+            previous_fingerprint: "SHA256:old".to_string(),
+            fingerprint: "SHA256:new".to_string(),
+        });
+        let value = serde_json::to_value(result).unwrap();
+        assert_eq!(value["type"], "store_key_rotation");
+        assert_eq!(value["value"]["previous_fingerprint"], "SHA256:old");
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use floria_control::{RecoveryKeyExporter, RecoveryKeyReport};
+use floria_control::{RecoveryKeyExporter, RecoveryKeyReport, StoreKeyRotationReport};
 use floria_store::AgeDirStore;
 use zeroize::Zeroizing;
 
@@ -52,6 +52,31 @@ impl RecoveryKeyExporter for RuntimeRecoveryKeyExporter {
             Ok(RecoveryKeyReport { path })
         };
         export().map_err(|error| format!("{error:#}"))
+    }
+
+    fn rotate_store_key(
+        &self,
+        destination: &Path,
+        passphrase: &str,
+    ) -> Result<StoreKeyRotationReport, String> {
+        let ActiveStoreKey::SecureEnclave(provider) = &self.key else {
+            return Err(format!(
+                "store key rotation needs the Secure Enclave key source (this store uses {})",
+                self.key.label()
+            ));
+        };
+        let rotation = floria_store::rotate_store_key(&self.store, provider, destination, passphrase)
+            .map_err(|error| format!("rotating the store key: {error}"))?;
+        tracing::info!(
+            previous = %rotation.previous_fingerprint,
+            current = %rotation.fingerprint,
+            "rotated the store key"
+        );
+        Ok(StoreKeyRotationReport {
+            recovery_key: rotation.recovery_key,
+            previous_fingerprint: rotation.previous_fingerprint,
+            fingerprint: rotation.fingerprint,
+        })
     }
 }
 

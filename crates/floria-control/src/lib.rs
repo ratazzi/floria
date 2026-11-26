@@ -23,7 +23,7 @@ pub use protocol::{
     SyncInboundManifest, SyncInboundObject, SyncInboundReport, SyncInboundRevision, SyncObjectAsset,
     SyncOutboundBatch, SyncOutboundCommit, SyncOutboundRevision, SyncProjectionDisposition,
     SyncSettlementReport, SyncVaultActivation, SyncVaultBootstrap, SyncVaultDevice,
-    SshConfigState, SshConfigStatus, SshIdentity,
+    SshConfigState, SshConfigStatus, SshIdentity, StoreKeyRotationReport,
     CONTROL_PROTOCOL_VERSION,
 };
 pub use server::{

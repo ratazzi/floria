@@ -2955,6 +2955,9 @@ fn cmd_control(command: ControlCmd, socket: Option<PathBuf>, config: &Path) -> R
         ControlResult::RecoveryKey(report) => {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        ControlResult::StoreKeyRotation(report) => {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         ControlResult::Diagnostics(report) => {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
