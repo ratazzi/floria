@@ -37,7 +37,8 @@ use floria_replication::record_journal::RecordJournal;
 use floria_replication::record_publisher::RecordPublisher;
 use floria_replication::sync_control::RecordSyncControl;
 use floria_store::{
-    AgeDirStore, KeychainKeyProvider, SecretId, SecretRecord, SecretStore, SshKeyProvider,
+    AgeDirStore, KeychainKeyProvider, SecretId, SecretRecord, SecretStore,
+    SecureEnclaveKeyProvider,
 };
 use floria_surface::{
     ensure_file_surface_link_in_snapshot, file_surface_instances, protected_checkout_links,
@@ -54,10 +55,12 @@ use tracing_subscriber::EnvFilter;
 mod diagnostics;
 mod health;
 mod recovery;
+mod store_key;
 
 use diagnostics::RuntimeDiagnostics;
 use health::RuntimeHealth;
 use recovery::RuntimeRecoveryKeyExporter;
+use store_key::ActiveStoreKey;
 
 const RUNTIME_CONFIG_RELATIVE_PATH: &str =
     "Library/Application Support/floria/floria.toml";
@@ -248,11 +251,25 @@ enum DiagnosticsCmd {
 
 #[derive(Subcommand)]
 enum KeysCmd {
-    /// Copy the store's ssh private key into the login Keychain (decrypted; passphrase from
-    /// FLORIA_KEY_PASSPHRASE if the key is protected). With the file gone, `key_source = "auto"`
-    /// reads the Keychain instead.
+    /// Move the store key into the login Keychain (from the ssh key file; passphrase from
+    /// FLORIA_KEY_PASSPHRASE if protected) or wrap it with the Secure Enclave (`--to
+    /// secure-enclave`, from the active source). `key_source = "auto"` picks up the new source.
     Import {
-        /// Delete the on-disk private key file after a successful import and verification.
+        /// Where to keep the store key.
+        #[arg(long, value_enum, default_value_t = KeyDestination::Keychain)]
+        to: KeyDestination,
+        /// Secure Enclave only: require Touch ID to unlock (default) or no interaction.
+        #[arg(long, value_enum, default_value_t = EnclaveProtectionArg::Biometry)]
+        protection: EnclaveProtectionArg,
+        /// Secure Enclave only: recovery-key file (from `keys export-recovery`) proving the key
+        /// is backed up; its passphrase comes from FLORIA_RECOVERY_PASSPHRASE.
+        #[arg(long, conflicts_with = "no_recovery_key")]
+        recovery_key: Option<PathBuf>,
+        /// Secure Enclave only: proceed without a verified recovery key. A Secure Enclave key
+        /// cannot be backed up; losing this Mac then loses the store.
+        #[arg(long)]
+        no_recovery_key: bool,
+        /// Delete the on-disk ssh private key file after a successful import and verification.
         #[arg(long)]
         remove_file: bool,
         #[arg(short, long, default_value_os_t = default_config_path())]
@@ -265,13 +282,38 @@ enum KeysCmd {
         #[arg(short, long, default_value_os_t = default_config_path())]
         config: PathBuf,
     },
-    /// Import a password-encrypted recovery key into an empty Keychain-backed store.
+    /// Import a password-encrypted recovery key into the Keychain, or into the Secure Enclave
+    /// when `key_source = "secure-enclave"`.
     ImportRecovery {
         /// Recovery-key file created by `keys export-recovery`.
         source: PathBuf,
+        /// Secure Enclave only: require Touch ID to unlock (default) or no interaction.
+        #[arg(long, value_enum, default_value_t = EnclaveProtectionArg::Biometry)]
+        protection: EnclaveProtectionArg,
         #[arg(short, long, default_value_os_t = default_config_path())]
         config: PathBuf,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum KeyDestination {
+    Keychain,
+    SecureEnclave,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum EnclaveProtectionArg {
+    Biometry,
+    None,
+}
+
+impl From<EnclaveProtectionArg> for floria_store::SecureEnclaveProtection {
+    fn from(value: EnclaveProtectionArg) -> Self {
+        match value {
+            EnclaveProtectionArg::Biometry => floria_store::SecureEnclaveProtection::Biometry,
+            EnclaveProtectionArg::None => floria_store::SecureEnclaveProtection::None,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -362,68 +404,79 @@ fn main() -> Result<()> {
             }
         },
         Cmd::Keys { command } => match command {
-            KeysCmd::Import { remove_file, config } => cmd_keys_import(remove_file, &config),
+            KeysCmd::Import {
+                to,
+                protection,
+                recovery_key,
+                no_recovery_key,
+                remove_file,
+                config,
+            } => match to {
+                KeyDestination::Keychain => cmd_keys_import(remove_file, &config),
+                KeyDestination::SecureEnclave => cmd_keys_import_secure_enclave(
+                    protection.into(),
+                    recovery_key.as_deref(),
+                    no_recovery_key,
+                    remove_file,
+                    &config,
+                ),
+            },
             KeysCmd::ExportRecovery { destination, config } => {
                 cmd_keys_export_recovery(&destination, &config)
             }
-            KeysCmd::ImportRecovery { source, config } => {
-                cmd_keys_import_recovery(&source, &config)
+            KeysCmd::ImportRecovery { source, protection, config } => {
+                cmd_keys_import_recovery(&source, protection.into(), &config)
             }
         },
     }
 }
 
-/// Pick the store's key provider from config. `auto` prefers the on-disk ssh key (dev: zero
-/// Keychain interaction) and falls back to the Keychain when the file is absent (after
-/// `keys import --remove-file`). Both sources hold the same key, so blobs stay interchangeable.
+/// Pick the store's key provider from config. `auto` prefers a Secure Enclave document, then the
+/// on-disk ssh key (dev: zero Keychain interaction), then the Keychain. All sources hold the same
+/// key, so blobs stay interchangeable.
 fn store_key_provider(cfg: &ResolvedConfig) -> (Arc<dyn floria_store::KeyProvider>, &'static str) {
-    let ssh = || -> Arc<dyn floria_store::KeyProvider> {
-        let passphrase = std::env::var("FLORIA_KEY_PASSPHRASE")
-            .ok()
-            .map(zeroize::Zeroizing::new);
-        Arc::new(SshKeyProvider::new(cfg.store_ssh_key.clone(), passphrase))
-    };
-    match cfg.store_key_source {
-        StoreKeySource::Ssh => (ssh(), "ssh"),
-        StoreKeySource::Keychain => (Arc::new(KeychainKeyProvider), "keychain"),
-        StoreKeySource::Auto => {
-            if cfg.store_ssh_key.exists() {
-                (ssh(), "auto: ssh file")
-            } else {
-                (Arc::new(KeychainKeyProvider), "auto: keychain")
-            }
-        }
-    }
+    let key = ActiveStoreKey::resolve(cfg);
+    (key.provider(), key.label())
 }
 
 /// Open the secret store from config. The private key passphrase, if any, comes from
-/// `FLORIA_KEY_PASSPHRASE` (dev convenience; interactive/Touch ID unlock is a later milestone).
+/// `FLORIA_KEY_PASSPHRASE`; a Secure Enclave key prompts for Touch ID on first decryption.
 fn open_store(cfg: &ResolvedConfig) -> Result<AgeDirStore> {
     open_store_with_provider(cfg).map(|(store, _)| store)
 }
 
-fn open_store_with_provider(
-    cfg: &ResolvedConfig,
-) -> Result<(AgeDirStore, Arc<dyn floria_store::KeyProvider>)> {
-    let (keys, source) = store_key_provider(cfg);
-    tracing::info!(source, "store key source");
-    let store = AgeDirStore::open(cfg.store_root.clone(), Arc::clone(&keys))
+fn open_store_with_provider(cfg: &ResolvedConfig) -> Result<(AgeDirStore, ActiveStoreKey)> {
+    let key = ActiveStoreKey::resolve(cfg);
+    tracing::info!(source = key.label(), "store key source");
+    let store = AgeDirStore::open(cfg.store_root.clone(), key.provider())
         .with_context(|| format!("opening store at {}", cfg.store_root.display()))?;
-    Ok((store, keys))
+    Ok((store, key))
 }
 
 fn initialize_store_key_if_needed(cfg: &ResolvedConfig) -> Result<()> {
-    let uses_keychain = match cfg.store_key_source {
-        StoreKeySource::Keychain => true,
-        StoreKeySource::Auto => !cfg.store_ssh_key.exists(),
-        StoreKeySource::Ssh => false,
-    };
-    if uses_keychain {
-        let created = KeychainKeyProvider::initialize_if_missing(&cfg.store_root)
-            .context("initializing the dedicated Floria store key")?;
-        if created {
-            tracing::info!("created dedicated Floria store key in the login Keychain");
+    match ActiveStoreKey::resolve(cfg) {
+        ActiveStoreKey::Keychain => {
+            let created = KeychainKeyProvider::initialize_if_missing(&cfg.store_root)
+                .context("initializing the dedicated Floria store key")?;
+            if created {
+                tracing::info!("created dedicated Floria store key in the login Keychain");
+            }
         }
+        ActiveStoreKey::SecureEnclave(provider) => {
+            let created = SecureEnclaveKeyProvider::initialize_if_missing(
+                provider.path(),
+                &cfg.store_root,
+                floria_store::SecureEnclaveProtection::Biometry,
+            )
+            .context("initializing the dedicated Floria store key")?;
+            if created {
+                tracing::info!(
+                    path = %provider.path().display(),
+                    "created dedicated Floria store key wrapped by the Secure Enclave"
+                );
+            }
+        }
+        ActiveStoreKey::SshFile(_) => {}
     }
     Ok(())
 }
@@ -573,10 +626,12 @@ fn cmd_diagnostics_export(
 
 fn cmd_keys_import(remove_file: bool, config: &Path) -> Result<()> {
     let cfg = load(config)?;
-    if matches!(cfg.store_key_source, StoreKeySource::Keychain)
-        || matches!(cfg.store_key_source, StoreKeySource::Auto) && !cfg.store_ssh_key.exists()
-    {
-        anyhow::bail!("the configured store already reads its key from Keychain");
+    let active = ActiveStoreKey::resolve(&cfg);
+    if !matches!(active, ActiveStoreKey::SshFile(_)) {
+        anyhow::bail!(
+            "the configured store reads its key from {}, not the ssh key file",
+            active.label()
+        );
     }
     let key_path = &cfg.store_ssh_key;
     let decrypted = recovery::read_ssh_private_key(key_path)?;
@@ -612,20 +667,110 @@ fn cmd_keys_import(remove_file: bool, config: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Wrap the active store key with a new Secure Enclave key. The same key is kept, so no store
+/// data is re-encrypted; the old source is left in place unless `--remove-file` drops the ssh
+/// key file.
+fn cmd_keys_import_secure_enclave(
+    protection: floria_store::SecureEnclaveProtection,
+    recovery_key: Option<&Path>,
+    no_recovery_key: bool,
+    remove_file: bool,
+    config: &Path,
+) -> Result<()> {
+    let cfg = load(config)?;
+    let active = ActiveStoreKey::resolve(&cfg);
+    if matches!(active, ActiveStoreKey::SecureEnclave(_)) {
+        anyhow::bail!("the configured store already reads its key from the Secure Enclave");
+    }
+    if !SecureEnclaveKeyProvider::is_available() {
+        anyhow::bail!("this Mac has no usable Secure Enclave");
+    }
+    let target = &cfg.store_secure_enclave_key;
+    if target.symlink_metadata().is_ok() {
+        anyhow::bail!(
+            "{} already exists; move it aside only if you are sure it is not the store's key",
+            target.display()
+        );
+    }
+
+    let (store, active) = open_store_with_provider(&cfg)?;
+    store
+        .verify_all()
+        .with_context(|| format!("verifying that the {} key decrypts every store version", active.label()))?;
+    let private_key = active.private_key()?;
+    let public = store_key::public_line(&private_key)?;
+
+    // The enclave key cannot be backed up: insist on proof that a recovery key exists.
+    match recovery_key {
+        Some(path) => {
+            let passphrase = recovery_passphrase(false)?;
+            let recovered = floria_store::decrypt_recovery_key(path, &passphrase)
+                .with_context(|| format!("decrypting recovery key {}", path.display()))?;
+            if store_key::public_line(&recovered)? != public {
+                anyhow::bail!(
+                    "recovery key {} belongs to a different store key; export a new one with \
+                     `floria keys export-recovery`",
+                    path.display()
+                );
+            }
+        }
+        None if no_recovery_key => {
+            eprintln!(
+                "warning: no recovery key verified; if this Mac is lost or Touch ID is \
+                 re-enrolled, the store cannot be decrypted"
+            );
+        }
+        None => anyhow::bail!(
+            "a Secure Enclave key cannot be backed up; pass --recovery-key <file> (from `floria \
+             keys export-recovery`) or --no-recovery-key"
+        ),
+    }
+
+    SecureEnclaveKeyProvider::install(target, &private_key, protection)
+        .context("wrapping the store key with the Secure Enclave")?;
+    // Prove the new source end to end (one Touch ID) before reporting success; never leave an
+    // unverified document behind for `auto` to prefer.
+    let provider: Arc<dyn floria_store::KeyProvider> =
+        Arc::new(SecureEnclaveKeyProvider::new(target.clone()));
+    let verified = AgeDirStore::open(cfg.store_root.clone(), provider)
+        .and_then(|store| store.verify_all().map(|_| ()));
+    if let Err(error) = verified {
+        let _ = std::fs::remove_file(target);
+        return Err(error).context("the Secure Enclave-wrapped key failed verification; removed it");
+    }
+    println!("wrapped the store key with the Secure Enclave at {}", target.display());
+
+    match cfg.store_key_source {
+        StoreKeySource::Auto => println!("key_source = \"auto\" now prefers the Secure Enclave"),
+        _ => println!("set [store] key_source = \"secure-enclave\" to use it"),
+    }
+    match (&active, remove_file) {
+        (ActiveStoreKey::SshFile(path), true) => {
+            std::fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
+            println!("removed {}", path.display());
+        }
+        (ActiveStoreKey::SshFile(path), false) => println!(
+            "{} is kept; anything that can read it can still decrypt the store",
+            path.display()
+        ),
+        (ActiveStoreKey::Keychain, _) => println!(
+            "the Keychain item {}/{} is kept; delete it once you no longer need it",
+            floria_store::KEYCHAIN_SERVICE,
+            floria_store::KEYCHAIN_ACCOUNT
+        ),
+        (ActiveStoreKey::SecureEnclave(_), _) => {}
+    }
+    Ok(())
+}
+
 fn cmd_keys_export_recovery(destination: &Path, config: &Path) -> Result<()> {
     let cfg = load(config)?;
-    open_store(&cfg)?
+    // Verify and export through one key value so a Secure Enclave key unlocks only once.
+    let (store, key) = open_store_with_provider(&cfg)?;
+    store
         .verify_all()
         .context("verifying that the active key decrypts every store version")?;
-    let private_key = match cfg.store_key_source {
-        StoreKeySource::Ssh => recovery::read_ssh_private_key(&cfg.store_ssh_key)?,
-        StoreKeySource::Auto if cfg.store_ssh_key.exists() => {
-            recovery::read_ssh_private_key(&cfg.store_ssh_key)?
-        }
-        StoreKeySource::Auto | StoreKeySource::Keychain => {
-            KeychainKeyProvider::export_private_key().context("reading the store key from Keychain")?
-        }
-    };
+    let private_key = key.private_key()?;
     let passphrase = recovery_passphrase(true)?;
     let path = floria_store::export_recovery_key(&private_key, &passphrase, destination)
         .with_context(|| format!("exporting recovery key to {}", destination.display()))?;
@@ -634,16 +779,22 @@ fn cmd_keys_export_recovery(destination: &Path, config: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cmd_keys_import_recovery(source: &Path, config: &Path) -> Result<()> {
+fn cmd_keys_import_recovery(
+    source: &Path,
+    protection: floria_store::SecureEnclaveProtection,
+    config: &Path,
+) -> Result<()> {
     let cfg = load(config)?;
-    if matches!(cfg.store_key_source, StoreKeySource::Ssh)
-        || matches!(cfg.store_key_source, StoreKeySource::Auto) && cfg.store_ssh_key.exists()
-    {
-        anyhow::bail!(
-            "this config uses the SSH key file at {}; recovery import targets a \
-             Keychain-backed store",
+    match ActiveStoreKey::resolve(&cfg) {
+        ActiveStoreKey::SshFile(_) => anyhow::bail!(
+            "this config uses the SSH key file at {}; recovery import targets a Keychain- or \
+             Secure Enclave-backed store",
             cfg.store_ssh_key.display()
-        );
+        ),
+        ActiveStoreKey::SecureEnclave(provider) => {
+            return import_recovery_into_secure_enclave(&cfg, source, provider.path(), protection)
+        }
+        ActiveStoreKey::Keychain => {}
     }
     let passphrase = recovery_passphrase(false)?;
     let private_key = floria_store::decrypt_recovery_key(source, &passphrase)
@@ -655,6 +806,41 @@ fn cmd_keys_import_recovery(source: &Path, config: &Path) -> Result<()> {
     floria_store::KeyProvider::recipients(&provider)?;
     let action = if imported { "imported" } else { "already installed" };
     println!("{action} recovery key in the login Keychain");
+    Ok(())
+}
+
+/// Recover onto this Mac's Secure Enclave, e.g. after a new machine or Touch ID re-enrolment.
+/// Unlike the Keychain path, existing store data is allowed — it is the usual reason to recover —
+/// but the recovered key must then decrypt every version before the document is kept.
+fn import_recovery_into_secure_enclave(
+    cfg: &ResolvedConfig,
+    source: &Path,
+    target: &Path,
+    protection: floria_store::SecureEnclaveProtection,
+) -> Result<()> {
+    if target.symlink_metadata().is_ok() {
+        anyhow::bail!(
+            "{} already exists; if this Mac can no longer unlock it, move it aside first",
+            target.display()
+        );
+    }
+    let passphrase = recovery_passphrase(false)?;
+    let private_key = floria_store::decrypt_recovery_key(source, &passphrase)
+        .with_context(|| format!("decrypting recovery key {}", source.display()))?;
+    SecureEnclaveKeyProvider::install(target, &private_key, protection)
+        .context("wrapping the recovery key with the Secure Enclave")?;
+    if cfg.store_root.join("device.age").exists() {
+        let provider: Arc<dyn floria_store::KeyProvider> =
+            Arc::new(SecureEnclaveKeyProvider::new(target.to_path_buf()));
+        let verified = AgeDirStore::open(cfg.store_root.clone(), provider)
+            .and_then(|store| store.verify_all().map(|_| ()));
+        if let Err(error) = verified {
+            let _ = std::fs::remove_file(target);
+            return Err(error)
+                .context("the recovery key does not decrypt the existing store; removed it");
+        }
+    }
+    println!("imported recovery key into the Secure Enclave at {}", target.display());
     Ok(())
 }
 
@@ -960,11 +1146,13 @@ fn cmd_mount(config: &Path) -> Result<()> {
         .with_context(|| format!("creating mount point {}", cfg.mount_path.display()))?;
     let support_dir = support_dir(&cfg)?.to_path_buf();
     let _instance = DaemonInstance::acquire(&support_dir)?;
-    tracing::info!("checking the dedicated Floria store key in the login Keychain");
+    tracing::info!("checking the dedicated Floria store key");
     initialize_store_key_if_needed(&cfg)?;
     recover_stale_mount(&cfg.mount_path)?;
     let catalog_path = support_dir.join("catalog.sqlite");
-    let (mut store, key_provider) = open_store_with_provider(&cfg)?;
+    let (mut store, active_key) = open_store_with_provider(&cfg)?;
+    // Same instance for every reopen below: a Secure Enclave key stays unlocked.
+    let key_provider = active_key.provider();
     let state_authenticator = Arc::new(
         floria_integrity::StateAuthenticator::keychain()
             .context("opening the Keychain security-state authority")?,
@@ -1090,11 +1278,7 @@ fn cmd_mount(config: &Path) -> Result<()> {
     let backup: Arc<dyn BackupService> =
         Arc::new(DaemonBackupService { store: Arc::clone(&concrete_store) });
     let recovery_key: Arc<dyn RecoveryKeyExporter> = Arc::new(
-        RuntimeRecoveryKeyExporter::new(
-            Arc::clone(&concrete_store),
-            cfg.store_key_source,
-            cfg.store_ssh_key.clone(),
-        ),
+        RuntimeRecoveryKeyExporter::new(Arc::clone(&concrete_store), active_key.clone()),
     );
     let store: Arc<dyn SecretStore> = concrete_store.clone();
     let health: Arc<dyn RuntimeHealthReporter> = Arc::new(RuntimeHealth::new(
@@ -3544,7 +3728,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        Arc::new(SshKeyProvider::new(path, None))
+        Arc::new(floria_store::SshKeyProvider::new(path, None))
     }
 
     fn resource(id: &str, secret_id: &str, enforcement: Enforcement) -> Resource {
@@ -4192,13 +4376,60 @@ mod tests {
                 .unwrap();
         match import.command {
             Cmd::Keys {
-                command: KeysCmd::ImportRecovery { source, config },
+                command: KeysCmd::ImportRecovery { source, protection, config },
             } => {
                 assert_eq!(source, PathBuf::from("/tmp/recovery.age"));
+                assert!(matches!(protection, EnclaveProtectionArg::Biometry));
                 assert_eq!(config, default_config_path());
             }
             _ => panic!("expected recovery import"),
         }
+    }
+
+    #[test]
+    fn keys_import_to_secure_enclave_parses_and_requires_one_recovery_choice() {
+        let import = Cli::try_parse_from([
+            "floria",
+            "keys",
+            "import",
+            "--to",
+            "secure-enclave",
+            "--protection",
+            "none",
+            "--recovery-key",
+            "/tmp/recovery.age",
+        ])
+        .unwrap();
+        match import.command {
+            Cmd::Keys {
+                command:
+                    KeysCmd::Import { to, protection, recovery_key, no_recovery_key, remove_file, .. },
+            } => {
+                assert!(to == KeyDestination::SecureEnclave);
+                assert!(matches!(protection, EnclaveProtectionArg::None));
+                assert_eq!(recovery_key, Some(PathBuf::from("/tmp/recovery.age")));
+                assert!(!no_recovery_key && !remove_file);
+            }
+            _ => panic!("expected keys import"),
+        }
+
+        assert!(Cli::try_parse_from([
+            "floria",
+            "keys",
+            "import",
+            "--to",
+            "secure-enclave",
+            "--recovery-key",
+            "/tmp/recovery.age",
+            "--no-recovery-key",
+        ])
+        .is_err());
+
+        let default = Cli::try_parse_from(["floria", "keys", "import"]).unwrap();
+        assert!(matches!(
+            default.command,
+            Cmd::Keys { command: KeysCmd::Import { to: KeyDestination::Keychain, .. } }
+        ));
     }
 
     #[test]

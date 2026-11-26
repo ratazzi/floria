@@ -80,19 +80,25 @@ pub struct StoreCfg {
     pub root: Option<PathBuf>,
     /// SSH private key used as the age identity. Defaults to `~/.ssh/id_ed25519`.
     pub ssh_key: Option<PathBuf>,
-    /// Where the decryption key comes from: `auto` (ssh file if present, else Keychain),
-    /// `ssh`, or `keychain`. Defaults to `auto`.
+    /// Where the decryption key comes from: `auto` (Secure Enclave document if present, else
+    /// ssh file if present, else Keychain), `ssh`, `keychain`, or `secure-enclave`. Defaults to
+    /// `auto`.
     pub key_source: Option<String>,
+    /// Secure Enclave-wrapped store key document. Must live outside `root` (backup activation
+    /// swaps the store directory). Defaults to `~/Library/Application Support/floria/store-key.se`.
+    pub secure_enclave_key: Option<PathBuf>,
 }
 
-/// Source of the store's decryption key. `Auto` keys off the ssh private key file's presence:
-/// a dev machine keeps the file and never touches the Keychain; removing the file (after
-/// `keys import`) flips the machine to Keychain without a config edit.
+/// Source of the store's decryption key. `Auto` keys off file presence: a Secure Enclave
+/// document wins, then the ssh private key file, then the Keychain. A dev machine keeps the ssh
+/// file and never touches the Keychain; `keys import` (optionally `--to secure-enclave`) flips the
+/// machine to another source without a config edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreKeySource {
     Auto,
     Ssh,
     Keychain,
+    SecureEnclave,
 }
 
 #[derive(Debug, Deserialize)]
@@ -127,6 +133,8 @@ pub struct ResolvedConfig {
     pub store_ssh_key: PathBuf,
     /// Where the store's decryption key comes from.
     pub store_key_source: StoreKeySource,
+    /// Secure Enclave-wrapped store key document (outside `store_root`).
+    pub store_secure_enclave_key: PathBuf,
     pub files: Vec<FileEntry>,
     /// Policy rules, evaluated first-match by priority. Synthesized from `[[rule]]` blocks,
     /// per-file `enforcement`, and a trailing catch-all default.
@@ -185,7 +193,12 @@ impl Config {
             .unwrap_or_else(default_agent_socket);
 
         let store =
-            self.store.unwrap_or(StoreCfg { root: None, ssh_key: None, key_source: None });
+            self.store.unwrap_or(StoreCfg {
+                root: None,
+                ssh_key: None,
+                key_source: None,
+                secure_enclave_key: None,
+            });
         let store_root = store
             .root
             .map(|p| expand_tilde(&p))
@@ -198,12 +211,26 @@ impl Config {
             None | Some("auto") => StoreKeySource::Auto,
             Some("ssh") => StoreKeySource::Ssh,
             Some("keychain") => StoreKeySource::Keychain,
+            Some("secure-enclave") => StoreKeySource::SecureEnclave,
             Some(other) => {
                 return Err(CoreError::config(format!(
-                    "store.key_source must be \"auto\", \"ssh\", or \"keychain\", got {other:?}"
+                    "store.key_source must be \"auto\", \"ssh\", \"keychain\", or \
+                     \"secure-enclave\", got {other:?}"
                 )))
             }
         };
+        let store_secure_enclave_key = store
+            .secure_enclave_key
+            .map(|p| expand_tilde(&p))
+            .unwrap_or_else(default_secure_enclave_key);
+        if store_secure_enclave_key.starts_with(&store_root) {
+            return Err(CoreError::config(format!(
+                "store.secure_enclave_key {} must be outside store.root {} (backup restore \
+                 replaces the store directory)",
+                store_secure_enclave_key.display(),
+                store_root.display()
+            )));
+        }
 
         let mut files = Vec::with_capacity(self.files.len());
         let mut seen = std::collections::HashSet::new();
@@ -228,6 +255,7 @@ impl Config {
             store_root,
             store_ssh_key,
             store_key_source,
+            store_secure_enclave_key,
             files,
             rules,
         })
@@ -507,6 +535,13 @@ fn default_store_root() -> PathBuf {
 }
 
 /// Default age identity: the user's SSH ed25519 key.
+fn default_secure_enclave_key() -> PathBuf {
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("Library/Application Support/floria/store-key.se")
+}
+
 fn default_ssh_key() -> PathBuf {
     let base = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -596,7 +631,29 @@ mod tests {
             resolve("[store]\nkey_source = \"keychain\"").unwrap().store_key_source,
             StoreKeySource::Keychain
         );
+        assert_eq!(
+            resolve("[store]\nkey_source = \"secure-enclave\"").unwrap().store_key_source,
+            StoreKeySource::SecureEnclave
+        );
         assert!(resolve("[store]\nkey_source = \"vault\"").is_err());
+    }
+
+    #[test]
+    fn secure_enclave_key_must_live_outside_the_store_root() {
+        let resolve = |body: &str| {
+            toml::from_str::<Config>(&format!(
+                "[mount]\npath = \"/tmp/fixture-mount\"\n[store]\nroot = \"/tmp/fixture-store\"\n{body}"
+            ))
+            .unwrap()
+            .resolve(Path::new("/tmp"))
+        };
+        assert_eq!(
+            resolve("secure_enclave_key = \"/tmp/fixture-key.se\"")
+                .unwrap()
+                .store_secure_enclave_key,
+            PathBuf::from("/tmp/fixture-key.se")
+        );
+        assert!(resolve("secure_enclave_key = \"/tmp/fixture-store/key.se\"").is_err());
     }
 
     #[test]
