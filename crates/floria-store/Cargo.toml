@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 floria-core = { workspace = true }
 floria-integrity = { workspace = true }
+floria-se = { workspace = true }
 age = { workspace = true }
 security-framework = { workspace = true }
 security-framework-sys = { workspace = true }
