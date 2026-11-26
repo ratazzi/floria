@@ -1086,12 +1086,17 @@ fn load(config: &Path) -> Result<ResolvedConfig> {
             );
         }
         let bundled = packaged_config_path()?;
-        let resolved = Config::load(&bundled)
+        let mut resolved = Config::load(&bundled)
             .with_context(|| format!("loading signed bundled config {}", bundled.display()))?;
         if resolved.store_key_source != StoreKeySource::Keychain || !resolved.files.is_empty() {
             anyhow::bail!(
                 "signed bundled config must use the Keychain store key and cannot declare command-backed files"
             );
+        }
+        // Once `keys import --to secure-enclave` has wrapped the same store key, the Secure
+        // Enclave document supersedes the Keychain item. Installs without it are unchanged.
+        if resolved.store_secure_enclave_key.symlink_metadata().is_ok() {
+            resolved.store_key_source = StoreKeySource::SecureEnclave;
         }
         return Ok(resolved);
     }
