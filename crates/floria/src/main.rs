@@ -3417,6 +3417,9 @@ fn cmd_doctor(config: &Path) -> Result<()> {
                     ok = false;
                 }
             }
+            if let ActiveStoreKey::SecureEnclave(enclave) = ActiveStoreKey::resolve(&cfg) {
+                ok &= doctor_secure_enclave(&enclave);
+            }
 
             match validate_existing_audit_log(&cfg.audit_log) {
                 Ok(()) => report("audit log permissions", true, ""),
@@ -3570,6 +3573,42 @@ fn is_macfuse_device_name(name: &std::ffi::OsStr) -> bool {
         return false;
     };
     !suffix.is_empty() && suffix.iter().all(|byte| byte.is_ascii_digit())
+}
+
+/// Secure Enclave checks that read only the document: doctor never unlocks or prompts.
+fn doctor_secure_enclave(enclave: &SecureEnclaveKeyProvider) -> bool {
+    let available = SecureEnclaveKeyProvider::is_available();
+    report(
+        "Secure Enclave available",
+        available,
+        "this Mac cannot use the Secure Enclave store key; restore with `keys import-recovery` on a Mac that can",
+    );
+    let status = match enclave.status() {
+        Ok(status) => status,
+        Err(error) => {
+            report("Secure Enclave store key document", false, &error.to_string());
+            return false;
+        }
+    };
+    report(&format!("store key {}", status.fingerprint), true, "");
+    if status.protection == floria_store::SecureEnclaveProtection::None {
+        advise(
+            "store key unlocks without Touch ID",
+            "any process of this user that can read the document can unlock the store",
+        );
+    }
+    if status.interrupted_rotation {
+        advise(
+            "a store key rotation was interrupted",
+            "the leftover .next document is unused and the next rotation removes it; rotate again to make sure the old key no longer opens device.age",
+        );
+    }
+    available
+}
+
+/// Doctor line that needs attention but does not fail the check.
+fn advise(name: &str, hint: &str) {
+    println!("  [!] {name} — {hint}");
 }
 
 fn report(name: &str, ok: bool, hint: &str) {

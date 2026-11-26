@@ -22,7 +22,8 @@ pub use keys::{
 };
 pub use recovery::{decrypt_recovery_key, export_recovery_key};
 pub use secure_enclave::{
-    rotate_store_key, SecureEnclaveKeyProvider, SecureEnclaveProtection, StoreKeyRotation,
+    rotate_store_key, SecureEnclaveKeyProvider, SecureEnclaveKeyStatus, SecureEnclaveProtection,
+    StoreKeyRotation,
 };
 pub use source::StoreSource;
 pub use store::{

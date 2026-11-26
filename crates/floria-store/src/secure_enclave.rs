@@ -144,6 +144,18 @@ impl SecureEnclaveKeyProvider {
         self.unlock()
     }
 
+    /// What `doctor` reports, read from the document alone: no enclave access, no Touch ID.
+    pub fn status(&self) -> StoreResult<SecureEnclaveKeyStatus> {
+        let document = self.read_document()?;
+        let public = ssh_key::PublicKey::from_openssh(&document.store_public_key)
+            .map_err(|error| StoreError::Key(format!("parse store_public_key: {error}")))?;
+        Ok(SecureEnclaveKeyStatus {
+            protection: self.protection()?,
+            fingerprint: public.fingerprint(ssh_key::HashAlg::Sha256).to_string(),
+            interrupted_rotation: self.staging_path().symlink_metadata().is_ok(),
+        })
+    }
+
     fn protection(&self) -> StoreResult<SecureEnclaveProtection> {
         match self.read_document()?.protection.as_str() {
             "biometry" => Ok(SecureEnclaveProtection::Biometry),
@@ -257,6 +269,17 @@ impl KeyProvider for SecureEnclaveKeyProvider {
         let private_key = self.unlock()?;
         parse_identity(&private_key, "secure enclave")
     }
+}
+
+/// Read-only state of a Secure Enclave store key document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecureEnclaveKeyStatus {
+    pub protection: SecureEnclaveProtection,
+    /// SHA-256 fingerprint of the store key's public half.
+    pub fingerprint: String,
+    /// A `.next` document is left from a rotation that did not finish. Harmless (never
+    /// authoritative) and removed by the next rotation.
+    pub interrupted_rotation: bool,
 }
 
 /// Outcome of [`rotate_store_key`]. Fingerprints are SHA-256 of the store key's public half.
@@ -572,14 +595,23 @@ mod tests {
             .unwrap();
         let old_key = provider.export_private_key().unwrap();
         let recovery = dir.path().join("recovery.age");
+        let before = provider.status().unwrap();
 
         let rotation =
             rotate_store_key(&store, &provider, &recovery, "fixture recovery passphrase").unwrap();
 
         // The exported path is normalized (tempdirs live under the /var -> /private/var symlink).
         assert_eq!(rotation.recovery_key, recovery.canonicalize().unwrap());
+        assert_eq!(rotation.previous_fingerprint, before.fingerprint);
         assert_ne!(rotation.previous_fingerprint, rotation.fingerprint);
         assert!(!provider.staging_path().exists());
+        let after = provider.status().unwrap();
+        assert_eq!(after.fingerprint, rotation.fingerprint);
+        assert_eq!(after.protection, SecureEnclaveProtection::None);
+        assert!(!after.interrupted_rotation);
+        std::fs::write(provider.staging_path(), b"leftover").unwrap();
+        assert!(provider.status().unwrap().interrupted_rotation);
+        std::fs::remove_file(provider.staging_path()).unwrap();
         let recovered =
             crate::decrypt_recovery_key(&recovery, "fixture recovery passphrase").unwrap();
         assert_eq!(fingerprint(&recovered).unwrap(), rotation.fingerprint);
