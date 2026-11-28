@@ -97,6 +97,7 @@ struct DashboardView: View {
     @State private var backupNotice: BackupNotice?
     @State private var backupOperationInProgress = false
     @State private var showingRecoveryKeyExport = false
+    @State private var showingStoreKeyRotation = false
     @State private var showingSync = false
     @State private var showingProtectFile = false
     @State private var showingNewSecret = false
@@ -195,6 +196,20 @@ struct DashboardView: View {
                         title: "Recovery Key Exported",
                         message:
                             "Store this file and its passphrase separately from this Mac.\n\(report.path)"
+                    )
+                })
+        }
+        .sheet(isPresented: $showingStoreKeyRotation) {
+            StoreKeyRotationSheet(
+                rotate: { destination, passphrase in
+                    try await state.workspace.rotateStoreKey(
+                        recoveryKeyAt: destination, passphrase: passphrase)
+                },
+                completed: { report in
+                    backupNotice = BackupNotice(
+                        title: "Store Key Rotated",
+                        message:
+                            "New key \(report.fingerprint)\nPrevious key \(report.previousFingerprint)\nStore the new recovery key and its passphrase separately from this Mac.\n\(report.recoveryKey)"
                     )
                 })
         }
@@ -378,6 +393,10 @@ struct DashboardView: View {
                 .disabled(backupOperationInProgress || !state.connected)
                 Button("Export Recovery Key…", systemImage: "key.horizontal") {
                     showingRecoveryKeyExport = true
+                }
+                .disabled(backupOperationInProgress || !state.connected)
+                Button("Rotate Store Key…", systemImage: "arrow.triangle.2.circlepath") {
+                    showingStoreKeyRotation = true
                 }
                 .disabled(backupOperationInProgress || !state.connected)
                 Divider()

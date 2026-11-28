@@ -57,3 +57,4 @@ floria-ssh = { path = "crates/floria-ssh" }
 floria-backup = { path = "crates/floria-backup" }
 floria-integrity = { path = "crates/floria-integrity" }
 floria-replication = { path = "crates/floria-replication" }
+floria-se = { path = "crates/floria-se" }

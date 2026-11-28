@@ -20,6 +20,12 @@ use crate::keys::validate_private_key;
 const RECOVERY_MAGIC: &[u8] = b"FLORIA-STORE-RECOVERY-KEY\0";
 const RECOVERY_FORMAT: u8 = 1;
 const MINIMUM_PASSPHRASE_CHARACTERS: usize = 12;
+/// Highest scrypt work factor (log2 N) accepted when decrypting a recovery key. Export picks
+/// about one second on the exporting Mac (19 on current Apple silicon); age's own default limit
+/// is derived from the *decrypting* machine's speed, so a slower Mac or a debug build refuses a
+/// perfectly valid file. A fixed cap stays generous for faster exporters while still bounding
+/// what a hostile file can cost.
+const MAX_RECOVERY_WORK_FACTOR: u8 = 22;
 
 /// Export one OpenSSH private key through an age passphrase envelope.
 ///
@@ -79,7 +85,10 @@ pub fn decrypt_recovery_key(source: &Path, passphrase: &str) -> StoreResult<Zero
         }
     };
     let mut reader = decryptor
-        .decrypt(&Secret::new(passphrase.to_string()), None)
+        .decrypt(
+            &Secret::new(passphrase.to_string()),
+            Some(MAX_RECOVERY_WORK_FACTOR),
+        )
         .map_err(|error| {
             StoreError::Crypto(format!("decrypt recovery key (wrong passphrase?): {error}"))
         })?;
@@ -210,6 +219,29 @@ mod tests {
         assert!(!ciphertext
             .windows(b"OPENSSH PRIVATE KEY".len())
             .any(|window| window == b"OPENSSH PRIVATE KEY"));
+    }
+
+    #[test]
+    fn scrypt_cost_above_the_fixed_cap_is_refused_before_any_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("recovery-key.age");
+        export_recovery_key(private_key().as_bytes(), "fixture passphrase", &destination).unwrap();
+
+        // Rewrite the stanza's work factor; the cap check runs before the header MAC.
+        let bytes = std::fs::read(&destination).unwrap();
+        let find = |haystack: &[u8], needle: &[u8]| {
+            haystack.windows(needle.len()).position(|window| window == needle)
+        };
+        let stanza_start = find(&bytes, b"-> scrypt ").unwrap();
+        let line_end = stanza_start + find(&bytes[stanza_start..], b"\n").unwrap();
+        let factor_start = bytes[..line_end].iter().rposition(|&b| b == b' ').unwrap() + 1;
+        let mut tampered = bytes[..factor_start].to_vec();
+        tampered.extend_from_slice((MAX_RECOVERY_WORK_FACTOR + 1).to_string().as_bytes());
+        tampered.extend_from_slice(&bytes[line_end..]);
+        std::fs::write(&destination, tampered).unwrap();
+
+        let error = decrypt_recovery_key(&destination, "fixture passphrase").unwrap_err();
+        assert!(error.to_string().contains("Excessive work"), "{error}");
     }
 
     #[test]

@@ -231,23 +231,38 @@ impl DeviceKeyStore {
         write_new_atomic(&self.path, &ciphertext)
     }
 
-    fn encrypt_material(&self, material: &DeviceKeyMaterial) -> StoreResult<Vec<u8>> {
-        let document = LocalDeviceSecretDocument {
-            format_version: VAULT_FORMAT_VERSION,
-            device_id: material.device_id.clone(),
-            signing_seed: encode(&material.signing_key.to_bytes()),
-            wrapping_identity: material
-                .wrapping_identity
-                .to_string()
-                .expose_secret()
-                .to_string(),
-        };
-        let plaintext = Zeroizing::new(
-            serde_json::to_vec(&document)
-                .map_err(|error| StoreError::Invalid(error.to_string()))?,
-        );
-        encrypt_with_provider(self.keys.as_ref(), &plaintext)
+    /// Re-encrypt the existing identity to `recipients` (store key rotation). The identity
+    /// itself is unchanged; only the at-rest wrapping moves. Callers hold the store maintenance
+    /// lock.
+    pub(crate) fn rewrap(&self, recipients: &dyn KeyProvider) -> StoreResult<()> {
+        let material = self.load()?;
+        let ciphertext = encrypt_material_to(recipients, &material)?;
+        write_replace_atomic(&self.path, &ciphertext)
     }
+
+    fn encrypt_material(&self, material: &DeviceKeyMaterial) -> StoreResult<Vec<u8>> {
+        encrypt_material_to(self.keys.as_ref(), material)
+    }
+}
+
+fn encrypt_material_to(
+    provider: &dyn KeyProvider,
+    material: &DeviceKeyMaterial,
+) -> StoreResult<Vec<u8>> {
+    let document = LocalDeviceSecretDocument {
+        format_version: VAULT_FORMAT_VERSION,
+        device_id: material.device_id.clone(),
+        signing_seed: encode(&material.signing_key.to_bytes()),
+        wrapping_identity: material
+            .wrapping_identity
+            .to_string()
+            .expose_secret()
+            .to_string(),
+    };
+    let plaintext = Zeroizing::new(
+        serde_json::to_vec(&document).map_err(|error| StoreError::Invalid(error.to_string()))?,
+    );
+    encrypt_with_provider(provider, &plaintext)
 }
 
 fn encrypt_with_provider(provider: &dyn KeyProvider, plaintext: &[u8]) -> StoreResult<Vec<u8>> {

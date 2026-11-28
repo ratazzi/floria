@@ -220,7 +220,7 @@ fn keychain_read_error(error: security_framework::base::Error) -> StoreError {
     }
 }
 
-fn store_root_has_data(root: &Path) -> StoreResult<bool> {
+pub(crate) fn store_root_has_data(root: &Path) -> StoreResult<bool> {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -259,7 +259,7 @@ pub(crate) fn validate_private_key(data: &[u8], context: &str) -> StoreResult<()
     parse_identity(data, context).map(|_| ())
 }
 
-fn parse_identity(data: &[u8], context: &str) -> StoreResult<Box<dyn age::Identity>> {
+pub(crate) fn parse_identity(data: &[u8], context: &str) -> StoreResult<Box<dyn age::Identity>> {
     let identity = age::ssh::Identity::from_buffer(BufReader::new(data), Some(context.to_string()))
         .map_err(|e| StoreError::Key(format!("parse ssh private key ({context}): {e:?}")))?;
     match &identity {

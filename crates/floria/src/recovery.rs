@@ -1,11 +1,12 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use floria_control::{RecoveryKeyExporter, RecoveryKeyReport};
-use floria_core::config::StoreKeySource;
-use floria_store::{AgeDirStore, KeychainKeyProvider};
+use floria_control::{RecoveryKeyExporter, RecoveryKeyReport, StoreKeyRotationReport};
+use floria_store::AgeDirStore;
 use zeroize::Zeroizing;
+
+use crate::store_key::ActiveStoreKey;
 
 /// One runtime recovery boundary shared by the GUI and the existing store implementation.
 ///
@@ -14,30 +15,18 @@ use zeroize::Zeroizing;
 /// private-file publication to `floria-store`.
 pub(crate) struct RuntimeRecoveryKeyExporter {
     store: Arc<AgeDirStore>,
-    key_source: StoreKeySource,
-    ssh_key: PathBuf,
+    key: ActiveStoreKey,
 }
 
 impl RuntimeRecoveryKeyExporter {
-    pub(crate) fn new(
-        store: Arc<AgeDirStore>,
-        key_source: StoreKeySource,
-        ssh_key: PathBuf,
-    ) -> Self {
-        Self { store, key_source, ssh_key }
+    /// `key` must be the value the daemon opened `store` with, so an already unlocked Secure
+    /// Enclave key is reused instead of prompting again.
+    pub(crate) fn new(store: Arc<AgeDirStore>, key: ActiveStoreKey) -> Self {
+        Self { store, key }
     }
 
     fn private_key(&self) -> Result<Zeroizing<Vec<u8>>> {
-        match self.key_source {
-            StoreKeySource::Ssh => read_ssh_private_key(&self.ssh_key),
-            StoreKeySource::Auto if self.ssh_key.exists() => {
-                read_ssh_private_key(&self.ssh_key)
-            }
-            StoreKeySource::Auto | StoreKeySource::Keychain => {
-                KeychainKeyProvider::export_private_key()
-                    .context("reading the store key from Keychain")
-            }
-        }
+        self.key.private_key()
     }
 }
 
@@ -63,6 +52,31 @@ impl RecoveryKeyExporter for RuntimeRecoveryKeyExporter {
             Ok(RecoveryKeyReport { path })
         };
         export().map_err(|error| format!("{error:#}"))
+    }
+
+    fn rotate_store_key(
+        &self,
+        destination: &Path,
+        passphrase: &str,
+    ) -> Result<StoreKeyRotationReport, String> {
+        let ActiveStoreKey::SecureEnclave(provider) = &self.key else {
+            return Err(format!(
+                "store key rotation needs the Secure Enclave key source (this store uses {})",
+                self.key.label()
+            ));
+        };
+        let rotation = floria_store::rotate_store_key(&self.store, provider, destination, passphrase)
+            .map_err(|error| format!("rotating the store key: {error}"))?;
+        tracing::info!(
+            previous = %rotation.previous_fingerprint,
+            current = %rotation.fingerprint,
+            "rotated the store key"
+        );
+        Ok(StoreKeyRotationReport {
+            recovery_key: rotation.recovery_key,
+            previous_fingerprint: rotation.previous_fingerprint,
+            fingerprint: rotation.fingerprint,
+        })
     }
 }
 

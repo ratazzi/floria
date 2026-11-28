@@ -1,6 +1,6 @@
 import Foundation
 
-let supportedControlProtocolVersion: UInt32 = 22
+let supportedControlProtocolVersion: UInt32 = 23
 
 struct ControlServerInfo: Decodable, Equatable, Sendable {
     let protocolVersion: UInt32?
@@ -1020,6 +1020,18 @@ struct RecoveryKeyReport: Codable, Equatable, Sendable {
     let path: String
 }
 
+struct StoreKeyRotationReport: Codable, Equatable, Sendable {
+    let recoveryKey: String
+    let previousFingerprint: String
+    let fingerprint: String
+
+    enum CodingKeys: String, CodingKey {
+        case fingerprint
+        case recoveryKey = "recovery_key"
+        case previousFingerprint = "previous_fingerprint"
+    }
+}
+
 struct DiagnosticsReport: Codable, Equatable, Sendable {
     let path: String
     let pathsIncluded: Bool
@@ -1493,6 +1505,7 @@ enum ControlCommand: Sendable {
     case backupCreate(destination: String)
     case backupVerify(backup: String)
     case recoveryKeyExport(destination: String, passphrase: String)
+    case storeKeyRotate(destination: String, passphrase: String)
     case diagnosticsExport(destination: String, includePaths: Bool)
     case replicationStatus
     case replicationCreate(directory: String)
@@ -1601,6 +1614,7 @@ enum ControlCommand: Sendable {
         case .backupCreate: "backup_create"
         case .backupVerify: "backup_verify"
         case .recoveryKeyExport: "recovery_key_export"
+        case .storeKeyRotate: "store_key_rotate"
         case .diagnosticsExport: "diagnostics_export"
         case .replicationStatus: "replication_status"
         case .replicationCreate: "replication_create"
@@ -1711,7 +1725,8 @@ enum ControlCommand: Sendable {
                 ControlRequest(
                     requestID: requestID, method: method,
                     params: BackupVerifyParams(backup: backup)))
-        case .recoveryKeyExport(let destination, let passphrase):
+        case .recoveryKeyExport(let destination, let passphrase),
+            .storeKeyRotate(let destination, let passphrase):
             return try encoder.encode(
                 ControlRequest(
                     requestID: requestID, method: method,

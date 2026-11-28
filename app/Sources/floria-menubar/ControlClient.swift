@@ -121,6 +121,19 @@ final class ControlClient: @unchecked Sendable {
         return report
     }
 
+    func rotateStoreKey(
+        destination: String,
+        passphrase: String
+    ) async throws -> StoreKeyRotationReport {
+        guard let report: StoreKeyRotationReport = try await request(
+            .storeKeyRotate(destination: destination, passphrase: passphrase),
+            expecting: "store_key_rotation", as: StoreKeyRotationReport.self)
+        else {
+            throw ControlClientError.missingResult("store_key_rotation")
+        }
+        return report
+    }
+
     func exportDiagnostics(
         destination: String,
         includePaths: Bool

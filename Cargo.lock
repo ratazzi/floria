@@ -699,6 +699,8 @@ dependencies = [
  "ff",
  "generic-array",
  "group",
+ "hkdf",
+ "pem-rfc7468",
  "pkcs8",
  "rand_core",
  "sec1",
@@ -993,6 +995,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "floria-se"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "getrandom 0.2.17",
+ "hkdf",
+ "p256",
+ "sha2",
+ "thiserror 2.0.18",
+ "zeroize",
+]
+
+[[package]]
 name = "floria-ssh"
 version = "0.1.0"
 dependencies = [
@@ -1015,6 +1030,7 @@ dependencies = [
  "ed25519-dalek",
  "floria-core",
  "floria-integrity",
+ "floria-se",
  "getrandom 0.2.17",
  "libc",
  "security-framework",

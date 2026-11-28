@@ -439,6 +439,32 @@
     }
 
     #[test]
+    fn store_key_rotation_requires_an_absolute_path_and_reports_runtime_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(directory.path().join("catalog.sqlite")).unwrap();
+        let recovery_key = FixtureRecoveryKeyExporter;
+        let rotate = |destination: PathBuf| {
+            dispatch(
+                &catalog,
+                DispatchServices {
+                    recovery_key: Some(&recovery_key),
+                    ..DispatchServices::default()
+                },
+                ControlCommand::StoreKeyRotate {
+                    destination,
+                    passphrase: SecretValue::new("fixture recovery phrase"),
+                },
+            )
+        };
+
+        let relative = rotate(PathBuf::from("Floria Recovery Key.age")).unwrap_err();
+        assert!(matches!(relative, DispatchError::Validation(_)));
+        // The fixture keeps the trait's default, which refuses rotation.
+        let unsupported = rotate(directory.path().join("Floria Recovery Key.age")).unwrap_err();
+        assert!(matches!(unsupported, DispatchError::RecoveryKey(_)));
+    }
+
+    #[test]
     fn recovery_key_export_uses_the_runtime_service_and_requires_an_absolute_path() {
         let directory = tempfile::tempdir().unwrap();
         let catalog = Catalog::open(directory.path().join("catalog.sqlite")).unwrap();
